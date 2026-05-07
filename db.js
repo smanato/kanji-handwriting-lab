@@ -1,6 +1,7 @@
 (function () {
   const STORAGE_KEY = 'kanji.lab.db.v1';
   const { BANK_VERSION, LEVELS, buildQuestionBank } = window.KanjiBank;
+  const GRADING_VERSION = '2026-05-07-strict-scope-v2';
 
   const nowIso = () => new Date().toISOString();
 
@@ -28,11 +29,32 @@
 
   function levelFromUnit(unit) {
     const text = String(unit || '').trim();
-    const match = text.match(/小[1-6]|小学[1-6]年|中学|中[1-3]/);
+    const match = text.match(/小[1-6]|小学[1-6]年|中学[1-3]年|中[1-3]|中学/);
     if (!match) return '未設定';
     if (match[0].startsWith('小学')) return `小${match[0].match(/[1-6]/)[0]}`;
-    if (match[0].startsWith('中')) return '中学';
+    if (match[0].startsWith('中学') && /[1-3]/.test(match[0])) return `中${match[0].match(/[1-3]/)[0]}`;
+    if (/^中[1-3]$/.test(match[0])) return match[0];
+    if (match[0].startsWith('中')) return '中1';
     return match[0];
+  }
+
+  function juniorLevelForOldIndex(index) {
+    if (index < 370) return '中1';
+    if (index < 740) return '中2';
+    return '中3';
+  }
+
+  function juniorIndexForOldIndex(index) {
+    if (index < 370) return index;
+    if (index < 740) return index - 370;
+    return Math.max(0, index - 740);
+  }
+
+  function oldJuniorIndex(item, fallbackIndex) {
+    const idMatch = String(item.id || '').match(/^bank_中学_(\d+)$/);
+    if (idMatch) return Number(idMatch[1]) - 1;
+    if (Number.isFinite(item.order) && item.order > 1026) return item.order - 1027;
+    return Math.max(0, fallbackIndex - 1026);
   }
 
   function makeSeedItems() {
@@ -59,8 +81,10 @@
     settings: {
       appName: 'Kanji Handwriting Lab',
       bankVersion: BANK_VERSION,
+      gradingVersion: GRADING_VERSION,
       strictness: 'balanced',
-      passScore: 58,
+      gradeMode: 'normal',
+      passScore: 72,
       repeatWrongImmediately: true,
       requireTwoPasses: true
     },
@@ -87,13 +111,38 @@
 
     delete db.settings.aiGrading;
     delete db.settings.aiModel;
+    if (!['study', 'normal', 'strict'].includes(db.settings.gradeMode)) {
+      db.settings.gradeMode = 'normal';
+      changed = true;
+    }
+    if (db.settings.gradingVersion !== GRADING_VERSION) {
+      db.settings.passScore = Math.max(Number(db.settings.passScore) || 0, 72);
+      db.settings.strictness = 'strict';
+      db.settings.gradingVersion = GRADING_VERSION;
+      changed = true;
+    }
 
     db.items = db.items.map((item, index) => {
       if (!item.level) changed = true;
+      const rawLevel = item.level || levelFromUnit(item.unit);
+      const oldIndex = rawLevel === '中学' ? oldJuniorIndex(item, index) : null;
+      const level = rawLevel === '中学' ? juniorLevelForOldIndex(oldIndex) : rawLevel;
+      const juniorIndex = rawLevel === '中学' ? juniorIndexForOldIndex(oldIndex) : null;
+      const reading = item.answer === '引' && level === '小2' && item.reading === 'いん' ? 'ひく' : item.reading;
+      if (reading !== item.reading || rawLevel !== level) changed = true;
       return {
         ...item,
-        level: item.level || levelFromUnit(item.unit),
+        level,
         order: Number.isFinite(item.order) ? item.order : index + 1,
+        reading: normalizeText(reading),
+        onReading: normalizeText(item.onReading),
+        kunReading: normalizeText(item.kunReading),
+        unit: rawLevel === '中学' ? `${level} 常用漢字 ${Math.floor(juniorIndex / 90) + 1}` : item.unit,
+        prompt: reading !== item.reading
+          ? '読み「ひく」に合う、小2で習う漢字を一字で書く。'
+          : rawLevel === '中学'
+            ? `読み「${normalizeText(reading)}」に合う、${level}相当で扱う常用漢字を一字で書く。`
+            : item.prompt,
         tags: Array.isArray(item.tags) ? item.tags : [],
         createdAt: item.createdAt || nowIso(),
         updatedAt: item.updatedAt || nowIso()
@@ -156,6 +205,8 @@
       level: normalizeText(input.level) || levelFromUnit(input.unit),
       unit: normalizeText(input.unit) || '未分類',
       reading: normalizeText(input.reading),
+      onReading: normalizeText(input.onReading),
+      kunReading: normalizeText(input.kunReading),
       answer: normalizeText(input.answer),
       prompt: normalizeText(input.prompt),
       example: normalizeText(input.example),
@@ -184,7 +235,9 @@
           answer: trimmed[2],
           prompt: trimmed[3],
           example: trimmed[4],
-          expectedStrokes: trimmed[5]
+          expectedStrokes: trimmed[5],
+          onReading: trimmed[6],
+          kunReading: trimmed[7]
         }, index + 1);
       }
 
@@ -235,7 +288,7 @@
   }
 
   function nextDueDate(box) {
-    const minutes = [0, 0, 45, 24 * 60, 3 * 24 * 60, 7 * 24 * 60, 14 * 24 * 60];
+    const minutes = [0, 45, 24 * 60, 3 * 24 * 60, 7 * 24 * 60, 14 * 24 * 60, 30 * 24 * 60];
     const delay = minutes[Math.max(0, Math.min(box, minutes.length - 1))];
     return new Date(Date.now() + delay * 60 * 1000).toISOString();
   }
@@ -283,13 +336,31 @@
     return { attempt, progress };
   }
 
-  function filterItemsByLevel(items, level = 'all') {
-    if (!level || level === 'all') return items;
-    return items.filter((item) => item.level === level);
+  function normalizeUnits(units) {
+    if (!units) return [];
+    if (Array.isArray(units)) return units.map(normalizeText).filter(Boolean);
+    return String(units).split('|').map(normalizeText).filter(Boolean);
   }
 
-  function summarizeLearner(db, learnerId, level = 'all') {
-    const itemIds = new Set(filterItemsByLevel(db.items, level).map((item) => item.id));
+  function normalizeIds(ids) {
+    if (!ids) return [];
+    if (Array.isArray(ids)) return ids.map(normalizeText).filter(Boolean);
+    return String(ids).split('|').map(normalizeText).filter(Boolean);
+  }
+
+  function filterItemsByScope(items, { level = 'all', units = [], itemIds = [] } = {}) {
+    const selectedUnits = normalizeUnits(units);
+    const selectedIds = normalizeIds(itemIds);
+    return items.filter((item) => {
+      const levelOk = !level || level === 'all' || item.level === level;
+      const unitOk = selectedIds.length || !selectedUnits.length || selectedUnits.includes(item.unit);
+      const itemOk = !selectedIds.length || selectedIds.includes(item.id);
+      return levelOk && unitOk && itemOk;
+    });
+  }
+
+  function summarizeLearner(db, learnerId, scope = {}) {
+    const itemIds = new Set(filterItemsByScope(db.items, scope).map((item) => item.id));
     const progress = Object.values(db.progress).filter((row) => row.learnerId === learnerId && itemIds.has(row.itemId));
     const attemptedRows = progress.filter((row) => row.attempts > 0);
     const now = new Date();
@@ -312,12 +383,12 @@
     };
   }
 
-  function reviewItems(db, learnerId, onlyWrong = false, level = 'all') {
+  function reviewItems(db, learnerId, onlyWrong = false, scope = {}) {
     const now = new Date();
-    return filterItemsByLevel(db.items, level)
+    return filterItemsByScope(db.items, scope)
       .map((item) => ({ item, progress: getProgress(db, learnerId, item.id) }))
       .filter(({ progress }) => {
-        if (onlyWrong) return progress.status === 'review' || progress.wrong > 0;
+        if (onlyWrong) return progress.status === 'review' || (progress.wrong > 0 && progress.status !== 'mastering');
         return progress.status === 'new' || progress.status === 'review' || new Date(progress.dueAt) <= now;
       })
       .sort((a, b) => {
@@ -327,37 +398,42 @@
       .map(({ item, progress }) => ({ ...item, progress }));
   }
 
-  function getBootstrap({ learnerId, level = 'all' } = {}) {
+  function getBootstrap({ learnerId, level = 'all', units = [], itemIds = [] } = {}) {
     const db = readDb();
     const useLearnerId = learnerId || db.learners[0]?.id;
-    const scopedItems = filterItemsByLevel(db.items, level);
+    const levelItems = filterItemsByScope(db.items, { level });
+    const selectableItems = filterItemsByScope(db.items, { level, units });
+    const scopedItems = filterItemsByScope(db.items, { level, units, itemIds });
     return {
       settings: db.settings,
       levels: LEVELS,
       learners: db.learners,
       items: scopedItems,
+      selectableItems,
       totalItems: db.items.length,
-      units: [...new Set(scopedItems.map((item) => item.unit))],
-      summary: useLearnerId ? summarizeLearner(db, useLearnerId, level) : null,
-      reviewQueue: useLearnerId ? reviewItems(db, useLearnerId, false, level).slice(0, 30) : []
+      units: [...new Set(levelItems.map((item) => item.unit))],
+      selectedUnits: normalizeUnits(units),
+      selectedItemIds: normalizeIds(itemIds),
+      summary: useLearnerId ? summarizeLearner(db, useLearnerId, { level, units, itemIds }) : null,
+      reviewQueue: useLearnerId ? reviewItems(db, useLearnerId, false, { level, units, itemIds }).slice(0, 30) : []
     };
   }
 
-  function getReview(learnerId, { onlyWrong = false, level = 'all' } = {}) {
+  function getReview(learnerId, { onlyWrong = false, level = 'all', units = [], itemIds = [] } = {}) {
     const db = readDb();
     if (!db.learners.some((l) => l.id === learnerId)) {
       throw new Error('生徒が見つかりません');
     }
     return {
-      items: reviewItems(db, learnerId, onlyWrong, level),
-      summary: summarizeLearner(db, learnerId, level)
+      items: reviewItems(db, learnerId, onlyWrong, { level, units, itemIds }),
+      summary: summarizeLearner(db, learnerId, { level, units, itemIds })
     };
   }
 
-  function getReports(learnerId, { level = 'all' } = {}) {
+  function getReports(learnerId, { level = 'all', units = [], itemIds = [] } = {}) {
     const db = readDb();
-    const summary = summarizeLearner(db, learnerId, level);
-    const items = filterItemsByLevel(db.items, level);
+    const summary = summarizeLearner(db, learnerId, { level, units, itemIds });
+    const items = filterItemsByScope(db.items, { level, units, itemIds });
     const progressRows = items.map((item) => ({
       item,
       progress: getProgress(db, learnerId, item.id)
@@ -443,10 +519,12 @@
   function updateSettings(patch) {
     const db = readDb();
     const passScore = Number(patch.passScore);
+    const gradeMode = ['study', 'normal', 'strict'].includes(patch.gradeMode) ? patch.gradeMode : db.settings.gradeMode || 'normal';
     db.settings = {
       ...db.settings,
       ...patch,
-      passScore: Number.isFinite(passScore) ? Math.max(35, Math.min(90, passScore)) : db.settings.passScore
+      gradeMode,
+      passScore: Number.isFinite(passScore) ? Math.max(40, Math.min(95, passScore)) : db.settings.passScore
     };
     delete db.settings.aiGrading;
     delete db.settings.aiModel;
@@ -454,10 +532,10 @@
     return db.settings;
   }
 
-  function exportItemsCsv({ level = 'all' } = {}) {
+  function exportItemsCsv({ level = 'all', units = [], itemIds = [] } = {}) {
     const db = readDb();
-    const items = filterItemsByLevel(db.items, level);
-    const header = ['level', 'unit', 'reading', 'answer', 'prompt', 'example', 'expectedStrokes'];
+    const items = filterItemsByScope(db.items, { level, units, itemIds });
+    const header = ['level', 'unit', 'reading', 'answer', 'prompt', 'example', 'expectedStrokes', 'onReading', 'kunReading'];
     const escape = (value) => `"${String(value ?? '').replace(/"/g, '""')}"`;
     const rows = [header.join(',')].concat(items.map((item) => header.map((key) => escape(item[key])).join(',')));
     return `﻿${rows.join('\n')}`;

@@ -9,10 +9,14 @@ const state = {
   reviewQueue: [],
   currentLearnerId: localStorage.getItem('kanji.currentLearner') || '',
   selectedLevel: localStorage.getItem('kanji.selectedLevel') || 'all',
+  selectedUnits: readStoredUnits(),
+  selectedItemIds: readStoredItemIds(),
+  selectableItems: [],
   testLimit: localStorage.getItem('kanji.testLimit') || '10',
   view: 'dashboard',
   session: null,
   report: null,
+  itemPickSearch: '',
   itemSearch: ''
 };
 
@@ -23,10 +27,76 @@ const testLimitOptions = [
   { id: 'all', label: '全部' }
 ];
 
+function readStoredUnits() {
+  try {
+    const value = JSON.parse(localStorage.getItem('kanji.selectedUnits') || '[]');
+    return Array.isArray(value) ? value.filter(Boolean) : [];
+  } catch {
+    return [];
+  }
+}
+
+function readStoredItemIds() {
+  try {
+    const value = JSON.parse(localStorage.getItem('kanji.selectedItemIds') || '[]');
+    return Array.isArray(value) ? value.filter(Boolean) : [];
+  } catch {
+    return [];
+  }
+}
+
+const RECENT_KEY = 'kanji.recentItemIds';
+const RECENT_BUFFER = 80;
+
+function readRecentIds() {
+  try {
+    const value = JSON.parse(localStorage.getItem(RECENT_KEY) || '[]');
+    return Array.isArray(value) ? value : [];
+  } catch {
+    return [];
+  }
+}
+
+function pushRecentIds(ids) {
+  if (!Array.isArray(ids) || !ids.length) return;
+  const prev = readRecentIds();
+  const merged = [...ids, ...prev.filter((id) => !ids.includes(id))].slice(0, RECENT_BUFFER);
+  try {
+    localStorage.setItem(RECENT_KEY, JSON.stringify(merged));
+  } catch {}
+}
+
+function shuffleArray(array) {
+  const arr = array.slice();
+  for (let i = arr.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+// 直近に出した問題は後ろに回す。ただし候補が少ない時は気にしない。
+function buildSessionQueue(items, limit, { honorRecent = true } = {}) {
+  if (!Array.isArray(items) || !items.length) return [];
+  const cap = Math.max(1, Number(limit) || items.length);
+  if (!honorRecent || items.length <= cap) {
+    const queue = shuffleArray(items).slice(0, cap);
+    pushRecentIds(queue.map((q) => q.id));
+    return queue;
+  }
+  const recent = new Set(readRecentIds());
+  const fresh = items.filter((item) => !recent.has(item.id));
+  const stale = items.filter((item) => recent.has(item.id));
+  const queue = shuffleArray(fresh).concat(shuffleArray(stale)).slice(0, cap);
+  pushRecentIds(queue.map((q) => q.id));
+  return queue;
+}
+
 const titles = {
   dashboard: 'ホーム',
   study: '学習編',
   test: 'テスト編',
+  flashcards: '復習カード',
   admin: '教材管理',
   report: '成績'
 };
@@ -61,14 +131,20 @@ function currentLearner() {
 function loadBootstrap() {
   const data = window.KanjiDB.getBootstrap({
     learnerId: state.currentLearnerId,
-    level: state.selectedLevel
+    level: state.selectedLevel,
+    units: state.selectedUnits,
+    itemIds: state.selectedItemIds
   });
   state.settings = data.settings;
   state.levels = data.levels || [];
   state.learners = data.learners;
   state.items = data.items;
+  state.selectableItems = data.selectableItems || data.items;
   state.totalItems = data.totalItems || data.items.length;
   state.units = data.units;
+  state.selectedUnits = state.selectedUnits.filter((unit) => state.units.includes(unit));
+  const selectableIds = new Set(state.selectableItems.map((item) => item.id));
+  state.selectedItemIds = state.selectedItemIds.filter((id) => selectableIds.has(id));
   if (!state.currentLearnerId && data.learners[0]) state.currentLearnerId = data.learners[0].id;
   if (!state.learners.some((learner) => learner.id === state.currentLearnerId) && state.learners[0]) {
     state.currentLearnerId = state.learners[0].id;
@@ -77,33 +153,59 @@ function loadBootstrap() {
   state.reviewQueue = data.reviewQueue;
   localStorage.setItem('kanji.currentLearner', state.currentLearnerId || '');
   localStorage.setItem('kanji.selectedLevel', state.selectedLevel || 'all');
+  localStorage.setItem('kanji.selectedUnits', JSON.stringify(state.selectedUnits));
+  localStorage.setItem('kanji.selectedItemIds', JSON.stringify(state.selectedItemIds));
   render();
 }
 
 function switchView(view) {
+  const previousView = state.view;
   state.view = view;
   $('#viewTitle').textContent = titles[view];
   $$('.nav-item').forEach((button) => button.classList.toggle('is-active', button.dataset.view === view));
   $$('.view').forEach((section) => section.classList.toggle('is-active', section.id === `view-${view}`));
+  if (previousView !== view) requestAnimationFrame(() => window.scrollTo(0, 0));
   if (view === 'report') loadReport();
-  if (view === 'study' && !state.session) prepareStudy();
-  if (view === 'test' && !state.session) prepareTest(false);
+  if (view === 'study' && state.session?.mode !== 'study') prepareStudy();
+  if (view === 'test' && state.session?.mode !== 'test') prepareTest(false);
+  if (view === 'flashcards' && state.session?.mode !== 'flashcards') prepareFlashcards();
 }
 
 function render() {
   renderLearnerSelect();
   renderLevelTabs();
+  renderScopePicker();
   renderTestLimitTabs();
   renderDashboard();
   renderAdmin();
   if (state.view === 'report') renderReport();
   if (state.session?.mode === 'study') renderStudy();
   if (state.session?.mode === 'test') renderTest();
+  if (state.session?.mode === 'flashcards') renderFlashcards();
 }
 
 function currentLevelLabel() {
   const found = state.levels.find((level) => level.id === state.selectedLevel);
   return found?.label || 'すべて';
+}
+
+function currentScopeLabel() {
+  if (state.selectedItemIds.length) return `${state.selectedItemIds.length}問を選択`;
+  if (!state.selectedUnits.length) return '全範囲';
+  if (state.selectedUnits.length === 1) return state.selectedUnits[0];
+  return `${state.selectedUnits.length}単元を選択`;
+}
+
+function currentScopeStatLabel() {
+  if (state.selectedItemIds.length) return '選択中の問題';
+  return `${currentScopeLabel()}の問題`;
+}
+
+function readingGuideHtml(item) {
+  const parts = [];
+  if (item.onReading) parts.push(`<span class="tag blue">音 ${escapeHtml(item.onReading)}</span>`);
+  if (item.kunReading) parts.push(`<span class="tag green">訓 ${escapeHtml(item.kunReading)}</span>`);
+  return parts.length ? `<div class="reading-guide">${parts.join('')}</div>` : '';
 }
 
 function renderLevelTabs() {
@@ -115,6 +217,60 @@ function renderLevelTabs() {
       ${escapeHtml(level.label)}
     </button>
   `).join('');
+}
+
+function renderScopePicker() {
+  const root = $('#unitTabs');
+  const summary = $('#scopeSummary');
+  const selectedRoot = $('#selectedKanjiList');
+  const searchInput = $('#kanjiSearchInput');
+  const resultsRoot = $('#kanjiSearchResults');
+  if (!root || !summary || !selectedRoot || !searchInput || !resultsRoot) return;
+  const selected = new Set(state.selectedUnits);
+  summary.textContent = `${currentScopeLabel()} / ${state.items.length}問`;
+  const allActive = selected.size === 0;
+  const unitButtons = state.units.map((unit) => `
+    <button class="unit-tab ${selected.has(unit) ? 'is-active' : ''}" data-unit-scope="${escapeHtml(unit)}" type="button">
+      ${escapeHtml(unit)}
+    </button>
+  `).join('');
+  root.innerHTML = `
+    <button class="unit-tab all ${allActive ? 'is-active' : ''}" data-scope-all type="button">全範囲</button>
+    ${unitButtons || '<span class="hint">この学年の単元はまだありません。</span>'}
+  `;
+  if (searchInput.value !== state.itemPickSearch) searchInput.value = state.itemPickSearch;
+
+  const selectedIds = new Set(state.selectedItemIds);
+  const selectedItems = state.selectedItemIds
+    .map((id) => state.selectableItems.find((item) => item.id === id) || state.items.find((item) => item.id === id))
+    .filter(Boolean);
+  selectedRoot.innerHTML = selectedItems.length ? selectedItems.map((item) => `
+    <button class="selected-kanji-chip" data-remove-kanji="${escapeHtml(item.id)}" type="button" title="選択解除">
+      <strong>${escapeHtml(item.answer)}</strong>
+      <span>${escapeHtml(item.reading)}</span>
+      <em>×</em>
+    </button>
+  `).join('') : '<span class="hint">漢字を選ぶと、その問題だけを出題します。</span>';
+
+  const query = state.itemPickSearch.trim();
+  const source = state.selectableItems.length ? state.selectableItems : state.items;
+  const matches = query
+    ? source.filter((item) => [item.answer, item.reading, item.onReading, item.kunReading, item.unit, item.prompt, item.example].join(' ').includes(query))
+    : [];
+  resultsRoot.innerHTML = query ? (
+    matches.length ? matches.slice(0, 18).map((item) => `
+      <article class="kanji-result ${selectedIds.has(item.id) ? 'is-selected' : ''}">
+        <button class="kanji-result-main" data-pick-kanji="${escapeHtml(item.id)}" type="button">
+          <span class="kanji-result-char">${escapeHtml(item.answer)}</span>
+          <span>
+            <strong>${escapeHtml(item.reading)}</strong>
+            <small>${escapeHtml(item.unit)}</small>
+            <em>${escapeHtml(item.prompt || item.example || '')}</em>
+          </span>
+        </button>
+      </article>
+    `).join('') : '<div class="empty small-empty">該当する漢字がありません。</div>'
+  ) : '';
 }
 
 function renderTestLimitTabs() {
@@ -133,6 +289,12 @@ function sessionLimit(count) {
   return Number.isFinite(limit) ? Math.min(count, limit) : Math.min(count, 10);
 }
 
+function scrollToWorkbench() {
+  requestAnimationFrame(() => {
+    document.querySelector('.view.is-active .workbench')?.scrollIntoView({ block: 'start' });
+  });
+}
+
 function renderLearnerSelect() {
   const select = $('#learnerSelect');
   select.innerHTML = state.learners.map((learner) => `
@@ -146,7 +308,7 @@ function renderDashboard() {
   const summary = state.summary || {};
   const accuracy = summary.accuracy == null ? '-' : `${summary.accuracy}%`;
   $('#statGrid').innerHTML = [
-    { label: `${currentLevelLabel()}の問題`, value: summary.totalItems ?? state.items.length, unit: '問', icon: '冊', tone: 'ink' },
+    { label: currentScopeStatLabel(), value: summary.totalItems ?? state.items.length, unit: '問', icon: '冊', tone: 'ink' },
     { label: '未着手', value: summary.untried ?? 0, unit: '問', icon: '新', tone: 'blue' },
     { label: '復習待ち', value: summary.review ?? 0, unit: '問', icon: '要', tone: 'red' },
     { label: '直近正答率', value: accuracy, unit: '', icon: '率', tone: 'green' }
@@ -164,6 +326,7 @@ function renderDashboard() {
       <div>
         <strong>${escapeHtml(item.reading)}</strong>
         <div class="queue-prompt">${escapeHtml(item.prompt || item.example || '')}</div>
+        ${readingGuideHtml(item)}
         <div class="meta">
           <span class="tag">${escapeHtml(item.unit)}</span>
           <span class="tag">${escapeHtml(item.level || '未設定')}</span>
@@ -176,14 +339,35 @@ function renderDashboard() {
     </article>
   `).join('') : '<div class="empty">今すぐ復習すべき問題はありません。新しい問題を登録するか、通常テストを始めてください。</div>';
 
+  const currentMode = state.settings?.gradeMode || 'normal';
+  const modeOptions = [
+    { id: 'study', label: '学習', hint: '甘め: まずは楽しく' },
+    { id: 'normal', label: '通常', hint: '標準: 家庭学習' },
+    { id: 'strict', label: 'テスト', hint: '厳しめ: 塾チェック' }
+  ];
+  const modeHint = modeOptions.find((m) => m.id === currentMode)?.hint || '';
+
   $('#settingsBox').innerHTML = `
     <div class="settings-list">
+      <div class="setting-card grade-mode-card">
+        <div class="setting-head">
+          <strong>採点の厳しさ</strong>
+          <small>${escapeHtml(modeHint)}</small>
+        </div>
+        <div class="grade-mode-tabs">
+          ${modeOptions.map((option) => `
+            <button class="grade-mode-tab ${option.id === currentMode ? 'is-active' : ''}" data-grade-mode="${option.id}" type="button">
+              ${escapeHtml(option.label)}
+            </button>
+          `).join('')}
+        </div>
+      </div>
       <label class="range-row setting-card">
         <span>
           <strong>合格ライン</strong><br>
-          <small>${state.settings?.passScore ?? 58} 点以上</small>
+          <small>${state.settings?.passScore ?? 72} 点以上</small>
         </span>
-        <input id="passScoreRange" type="range" min="40" max="82" value="${state.settings?.passScore ?? 58}">
+        <input id="passScoreRange" type="range" min="55" max="90" value="${state.settings?.passScore ?? 72}">
       </label>
       <label class="switch-row setting-card">
         <span>
@@ -199,7 +383,7 @@ function renderDashboard() {
 function filteredItems() {
   const q = state.itemSearch.trim();
   if (!q) return state.items;
-  return state.items.filter((item) => [item.level, item.unit, item.reading, item.answer, item.prompt, item.example].join(' ').includes(q));
+  return state.items.filter((item) => [item.level, item.unit, item.reading, item.onReading, item.kunReading, item.answer, item.prompt, item.example].join(' ').includes(q));
 }
 
 function renderAdmin() {
@@ -221,6 +405,7 @@ function renderAdmin() {
         <div class="item-unit">${escapeHtml(item.unit)}</div>
         <strong>${escapeHtml(item.reading)}</strong>
         <div class="item-prompt">${escapeHtml(item.prompt || item.example || '')}</div>
+        ${readingGuideHtml(item)}
       </div>
       <button class="button small icon-button danger-soft" data-delete-item="${item.id}" type="button" title="削除" aria-label="削除">
         <span aria-hidden="true">×</span>
@@ -236,9 +421,18 @@ function persistSettings(patch) {
 }
 
 function prepareStudy() {
-  const sorted = state.items.slice().sort((a, b) => a.order - b.order);
-  const queue = sorted.slice(0, sessionLimit(sorted.length));
+  const learner = currentLearner();
+  if (!learner) return toast('先に生徒を追加してください');
+  const data = window.KanjiDB.getReview(learner.id, {
+    onlyWrong: false,
+    level: state.selectedLevel || 'all',
+    units: state.selectedUnits,
+    itemIds: state.selectedItemIds
+  });
+  const sourceItems = data.items.length ? data.items : state.items;
+  const queue = buildSessionQueue(sourceItems, sessionLimit(sourceItems.length));
   if (!queue.length) return toast('学習できる問題がありません');
+  state.summary = data.summary;
   state.session = {
     mode: 'study',
     queue,
@@ -253,6 +447,7 @@ function prepareStudy() {
   };
   switchView('study');
   renderStudy();
+  scrollToWorkbench();
 }
 
 function prepareTest(onlyWrong) {
@@ -260,14 +455,16 @@ function prepareTest(onlyWrong) {
   if (!learner) return toast('先に生徒を追加してください');
   const data = window.KanjiDB.getReview(learner.id, {
     onlyWrong: Boolean(onlyWrong),
-    level: state.selectedLevel || 'all'
+    level: state.selectedLevel || 'all',
+    units: state.selectedUnits,
+    itemIds: state.selectedItemIds
   });
   const sourceItems = data.items.length ? data.items : (onlyWrong ? [] : state.items);
   if (!sourceItems.length) {
     toast(onlyWrong ? '間違い復習の問題はありません' : '出題できる問題がありません');
     return;
   }
-  const queue = sourceItems.slice(0, sessionLimit(sourceItems.length)).map((item) => ({ ...item, retry: 0 }));
+  const queue = buildSessionQueue(sourceItems, sessionLimit(sourceItems.length)).map((item) => ({ ...item, retry: 0 }));
   state.summary = data.summary;
   state.session = {
     mode: 'test',
@@ -284,6 +481,39 @@ function prepareTest(onlyWrong) {
   };
   switchView('test');
   renderTest();
+  scrollToWorkbench();
+}
+
+function prepareFlashcards() {
+  const learner = currentLearner();
+  if (!learner) return toast('先に生徒を追加してください');
+  const data = window.KanjiDB.getReview(learner.id, {
+    onlyWrong: true,
+    level: state.selectedLevel || 'all',
+    units: state.selectedUnits,
+    itemIds: state.selectedItemIds
+  });
+  const sourceItems = data.items;
+  const queue = buildSessionQueue(sourceItems, sessionLimit(sourceItems.length)).map((item) => ({ ...item, retry: 0 }));
+  state.summary = data.summary;
+  state.session = {
+    mode: 'flashcards',
+    queue,
+    availableCount: sourceItems.length,
+    limit: state.testLimit,
+    index: 0,
+    startedAt: Date.now(),
+    showAnswer: false,
+    submitting: false,
+    finished: !queue.length,
+    empty: !queue.length,
+    wrongSeen: 0,
+    passSeen: 0
+  };
+  switchView('flashcards');
+  if (!queue.length) toast('復習カードはまだありません。間違えた問題がここに集まります');
+  renderFlashcards();
+  scrollToWorkbench();
 }
 
 function singleItemSession(itemId) {
@@ -302,6 +532,7 @@ function singleItemSession(itemId) {
   };
   switchView('test');
   renderTest();
+  scrollToWorkbench();
 }
 
 function sessionProgressHtml(session) {
@@ -347,6 +578,7 @@ function renderStudy() {
           <p class="eyebrow">${escapeHtml(item.unit)}</p>
           <div class="reading">${escapeHtml(item.reading)}</div>
           <p class="prompt-text">${escapeHtml(item.prompt || item.example || '読みを見て漢字を書きます。')}</p>
+          ${readingGuideHtml(item)}
         </div>
         <div class="study-focus-card">
           <div>
@@ -374,6 +606,9 @@ function renderStudy() {
           </button>
           <button class="${nextButtonClass}" data-study-pass type="button" ${session.submitting ? 'disabled' : ''}>
             <span aria-hidden="true">→</span>次の漢字へ
+          </button>
+          <button class="button ghost full" data-prev-item type="button" ${session.index <= 0 ? 'disabled' : ''}>
+            <span aria-hidden="true">←</span>前の問題へ
           </button>
           <button class="button secondary full" data-study-repeat type="button" ${session.submitting ? 'disabled' : ''}>
             <span aria-hidden="true">↻</span>もう一回出す
@@ -403,6 +638,7 @@ function studyPadHtml(session) {
       <div class="study-bottom-actions">
         <button class="button primary full" data-study-grade type="button" ${disabled}><span aria-hidden="true">○</span>${session?.grading ? '採点中' : hasGrade ? 'もう一度採点' : '採点する'}</button>
         <button class="${hasGrade ? 'button primary full' : 'button secondary full'}" data-study-pass type="button" ${disabled}><span aria-hidden="true">→</span>次の漢字へ</button>
+        <button class="button ghost full" data-prev-item type="button" ${session?.index <= 0 ? 'disabled' : ''}><span aria-hidden="true">←</span>前の問題へ</button>
         <button class="button secondary full" data-study-repeat type="button" ${disabled}><span aria-hidden="true">↻</span>もう一回出す</button>
       </div>
     </div>
@@ -448,6 +684,7 @@ function renderTest() {
           <p class="eyebrow">${escapeHtml(item.unit)}</p>
           <div class="reading">${escapeHtml(item.reading)}</div>
           <p class="prompt-text">${escapeHtml(item.prompt || item.example || '読みを見て、下に漢字を書いてください。')}</p>
+          ${readingGuideHtml(item)}
         </div>
         ${padHtml('testPad', '解答キャンバス')}
       </div>
@@ -460,11 +697,99 @@ function renderTest() {
           </div>
         `}
         ${grade ? '<button class="button primary full" id="nextTestItem" type="button"><span aria-hidden="true">→</span>次へ</button>' : `<button class="button primary full hero-action" id="gradeButton" type="button" ${session.grading ? 'disabled' : ''}><span aria-hidden="true">○</span>${session.grading ? '採点中' : '採点する'}</button>`}
+        <button class="button ghost full" data-prev-item type="button" ${session.index <= 0 ? 'disabled' : ''}><span aria-hidden="true">←</span>前の問題へ</button>
         <button class="button ghost full" id="endSession" type="button">終了</button>
       </aside>
     </div>
   `;
   mountPad('testPad');
+}
+
+function renderFlashcards() {
+  const root = $('#flashcardWorkbench');
+  if (!root) return;
+  const session = state.session?.mode === 'flashcards' ? state.session : null;
+  if (!session) {
+    root.innerHTML = flashcardFinishedHtml('復習カードを始めます', 'ホームの「復習カード」から、間違えた問題だけを短く確認できます。', true);
+    return;
+  }
+
+  if (session.empty) {
+    root.innerHTML = flashcardFinishedHtml('復習カードはありません', '間違えた問題が出ると、ここに自動でカード化されます。', true);
+    return;
+  }
+
+  if (session.finished) {
+    root.innerHTML = flashcardFinishedHtml('復習カード完了', '「覚えた」にした問題は定着へ進み、「もう一回」にした問題は同じ回の後ろに戻しました。');
+    return;
+  }
+
+  const item = session.queue[session.index];
+  if (!item) {
+    session.finished = true;
+    renderFlashcards();
+    return;
+  }
+
+  const showAnswer = Boolean(session.showAnswer);
+  const promptText = item.prompt || item.example || '読みを見て、答えの漢字を思い出してください。';
+  root.innerHTML = `
+    <div class="session-shell flashcard-shell">
+      <div class="flashcard-stage">
+        <div class="flashcard-topline">
+          <div class="meta">
+            <span class="tag">${escapeHtml(item.unit)}</span>
+            <span class="tag blue">${escapeHtml(item.level || '未設定')}</span>
+            ${item.progress?.wrong ? `<span class="tag red">間違い ${item.progress.wrong}回</span>` : ''}
+            ${item.retry ? `<span class="tag red">もう一回 ${item.retry}回目</span>` : ''}
+          </div>
+          <span class="flashcard-count">${Math.min(session.index + 1, session.queue.length)} / ${session.queue.length}</span>
+        </div>
+        <article class="flashcard-card ${showAnswer ? 'is-back' : ''}">
+          <div class="flashcard-label">${showAnswer ? 'Answer' : 'Question'}</div>
+          ${showAnswer ? `
+            <div class="flashcard-answer-grid">
+              <div class="flashcard-answer">${escapeHtml(item.answer)}</div>
+            </div>
+            <div class="flashcard-back-copy">
+              <strong>${escapeHtml(item.reading)}</strong>
+              <p>${escapeHtml(promptText)}</p>
+              ${item.example ? `<small>例文: ${escapeHtml(item.example)}</small>` : ''}
+              ${readingGuideHtml(item)}
+            </div>
+          ` : `
+            <div class="flashcard-reading">${escapeHtml(item.reading)}</div>
+            <p class="flashcard-prompt">${escapeHtml(promptText)}</p>
+            ${item.example ? `<div class="flashcard-example">例文: ${escapeHtml(item.example)}</div>` : ''}
+            ${readingGuideHtml(item)}
+          `}
+        </article>
+        <div class="flashcard-actions">
+          <button class="button ${showAnswer ? 'ghost' : 'primary hero-action'}" data-flip-card type="button">
+            <span aria-hidden="true">${showAnswer ? '◐' : '○'}</span>${showAnswer ? '問題に戻る' : '答えを見る'}
+          </button>
+          <button class="button danger hero-action" data-card-repeat type="button" ${!showAnswer || session.submitting ? 'disabled' : ''}>
+            <span aria-hidden="true">↻</span>もう一回
+          </button>
+          <button class="button primary hero-action" data-card-pass type="button" ${!showAnswer || session.submitting ? 'disabled' : ''}>
+            <span aria-hidden="true">✓</span>覚えた
+          </button>
+        </div>
+      </div>
+      <aside class="side-panel flashcard-side">
+        ${sessionProgressHtml(session)}
+        <div class="feedback-box calm">
+          <p class="eyebrow">Flashcard</p>
+          <h3>${showAnswer ? '覚えていたか選びます。' : '頭の中で答えてから確認します。'}</h3>
+          <p>${showAnswer ? '不安なら「もう一回」。できたら「覚えた」で次に進みます。' : '手書きせずに、移動時間でも苦手だけを高速チェックできます。'}</p>
+        </div>
+        <button class="button ghost full" data-prev-item type="button" ${session.index <= 0 ? 'disabled' : ''}>
+          <span aria-hidden="true">←</span>前のカードへ
+        </button>
+        <button class="button ghost full" id="endSession" type="button">終了</button>
+      </aside>
+    </div>
+  `;
 }
 
 function gradeHtml(grade, item) {
@@ -479,6 +804,21 @@ function gradeHtml(grade, item) {
       <p>${escapeHtml(grade.feedback || '')}</p>
       <div class="answer-reveal">
         <strong>${escapeHtml(item.answer)}</strong>
+      </div>
+    </div>
+  `;
+}
+
+function flashcardFinishedHtml(title, text, empty = false) {
+  return `
+    <div class="panel flashcard-done-panel">
+      <p class="eyebrow">${empty ? 'Ready' : 'Finished'}</p>
+      <h2>${title}</h2>
+      <p class="hint">${text}</p>
+      <div class="quick-actions">
+        <button class="button primary" data-view-jump="dashboard" type="button"><span aria-hidden="true">⌂</span>ホームへ</button>
+        <button class="button gold" id="startFlashcardsAgain" type="button"><span aria-hidden="true">□</span>復習カードを開く</button>
+        <button class="button danger" id="startWrongTestAgain" type="button"><span aria-hidden="true">!</span>間違いだけテスト</button>
       </div>
     </div>
   `;
@@ -521,22 +861,31 @@ class WritingPad {
 
   bind() {
     this.canvas.addEventListener('pointerdown', (event) => {
+      event.preventDefault();
+      document.body.classList.add('is-writing');
       this.canvas.setPointerCapture(event.pointerId);
       this.current = [this.point(event)];
       this.redraw();
     });
     this.canvas.addEventListener('pointermove', (event) => {
       if (!this.current) return;
+      event.preventDefault();
       this.current.push(this.point(event));
       this.redraw();
     });
-    const finish = () => {
+    const finish = (event) => {
+      event?.preventDefault?.();
       if (this.current?.length) this.strokes.push(this.current);
       this.current = null;
+      document.body.classList.remove('is-writing');
       this.redraw();
     };
     this.canvas.addEventListener('pointerup', finish);
     this.canvas.addEventListener('pointercancel', finish);
+    ['touchstart', 'touchmove', 'touchend', 'touchcancel'].forEach((type) => {
+      this.canvas.addEventListener(type, (event) => event.preventDefault(), { passive: false });
+    });
+    this.canvas.addEventListener('contextmenu', (event) => event.preventDefault());
   }
 
   point(event) {
@@ -721,6 +1070,186 @@ function maskBounds(maskObj) {
   return { minX, minY, maxX, maxY, width: maxX - minX + 1, height: maxY - minY + 1 };
 }
 
+function maskCenter(maskObj) {
+  const { mask, cols, rows } = maskObj;
+  let sx = 0;
+  let sy = 0;
+  let total = 0;
+  for (let y = 0; y < rows; y += 1) {
+    for (let x = 0; x < cols; x += 1) {
+      if (mask[y * cols + x]) {
+        sx += x;
+        sy += y;
+        total += 1;
+      }
+    }
+  }
+  return total ? { cx: sx / total / cols, cy: sy / total / rows, total } : null;
+}
+
+const LOW_STROKE_KANJI = new Set([
+  '一','二','三','四','五','六','七','八','九','十',
+  '人','入','大','小','上','下','中','口','日','月','火','水','木','金','土',
+  '川','山','子','女','力','刀','工','士','千','干','弓','刃','刈','刊','刑',
+  '丁','九','七','二','八','九','匹','匂','勺','凡','也','已','弔','屯',
+  '心','戸','戈','支','互','井','与','夕','寸','才','円','元','文','方',
+  '父','分','切','区','少','王','犬','化','仁','介','今','内','双','反','友',
+  '及','収','匠','卯','卞','厄','叉','只','尺','屯','幻','弁','戸','支',
+  '比','片','牙','牛','犯','玉','瓦','甘','生','用','田','由','甲','申','白',
+  '皮','皿','目','矛','矢','石','示','禾','穴','立','瓜','末','本'
+]);
+
+function isLowStrokeItem(item) {
+  const expected = Number(item?.expectedStrokes);
+  if (Number.isFinite(expected) && expected > 0) return expected <= 3;
+  if (!item?.answer) return false;
+  const chars = [...item.answer];
+  return chars.length === 1 && LOW_STROKE_KANJI.has(chars[0]);
+}
+
+const GRADE_PROFILES = {
+  study:  { passScore: 60, coverage: 0.46, precision: 0.40, areaMin: 0.35, areaMax: 2.5, size: 0.20, center: 0.50, aspect: 0.50 },
+  normal: { passScore: 72, coverage: 0.55, precision: 0.48, areaMin: 0.45, areaMax: 2.1, size: 0.25, center: 0.55, aspect: 0.55 },
+  strict: { passScore: 80, coverage: 0.60, precision: 0.52, areaMin: 0.50, areaMax: 1.9, size: 0.30, center: 0.60, aspect: 0.60 }
+};
+
+function gradeProfile(settings, isLow) {
+  const mode = settings?.gradeMode && GRADE_PROFILES[settings.gradeMode] ? settings.gradeMode : 'normal';
+  const base = { ...GRADE_PROFILES[mode] };
+  if (Number.isFinite(Number(settings?.passScore))) base.passScore = Number(settings.passScore);
+  if (!isLow) return base;
+  return {
+    passScore: Math.max(40, base.passScore - 6),
+    coverage: Math.max(0.30, base.coverage - 0.10),
+    precision: Math.max(0.32, base.precision - 0.06),
+    areaMin: Math.max(0.20, base.areaMin - 0.10),
+    areaMax: base.areaMax + 0.4,
+    size: Math.max(0.15, base.size - 0.05),
+    center: Math.max(0.40, base.center - 0.05),
+    aspect: Math.max(0.40, base.aspect - 0.05)
+  };
+}
+
+function buildSingleFeedback({ char, signals, gates, passed }) {
+  if (passed) return signals.aspectScore > 0.7 ? `「${char}」の形がきれいに整っています。` : `「${char}」よく書けています。`;
+  if (signals.coverage < 0.45) return `「${char}」の線や部品が足りないかも。正解の字と見比べましょう。`;
+  if (signals.precision < 0.40) return '余分な線がはみ出ているかも。中央にすっきり書いてみましょう。';
+  if (signals.areaRatio > 2.2) return '線の量が多すぎます。重ね書きを減らしましょう。';
+  if (signals.areaRatio < 0.45) return '線の量が少ないです。書き足りない部品がないか確認しましょう。';
+  if (signals.centerScore < 0.55) return '字が中央からずれています。マスの真ん中に書いてください。';
+  if (signals.aspectScore < 0.55) return '縦横のバランスが合っていません。';
+  if (signals.sizeScore < 0.30) return 'マスいっぱいに大きく書いてみてください。';
+  if (gates && gates.strokeMatch === false && signals.expectedStrokes) {
+    return `画数が違うかも（書いた数 ${signals.strokeCount} / 目安 ${signals.expectedStrokes}画）。`;
+  }
+  return 'あと少しです。形と位置を整えてみましょう。';
+}
+
+function buildCompoundFeedback(charScores, passed) {
+  if (passed) return '熟語のすべての文字が正解に近い形で書けています。';
+  const missing = charScores.filter((c) => c.missing);
+  if (missing.length) {
+    return `${missing.map((c) => `「${c.char}」`).join('・')} がまだ書けていません。`;
+  }
+  const failed = charScores.filter((c) => !c.passed);
+  if (failed.length) {
+    const worst = failed.reduce((a, b) => (a.score < b.score ? a : b));
+    return `${failed.map((c) => `「${c.char}」`).join('・')} の形がまだ違うようです（${worst.char}: ${worst.score}点）。`;
+  }
+  return 'もう少し正確に書いてみましょう。';
+}
+
+function gradeSingleChar(char, strokes, { settings = {}, expectedStrokes = null, item = null } = {}) {
+  const width = 320;
+  const height = 220;
+  const userCanvas = drawNormalizedStrokes(strokes, width, height);
+  const targetCanvas = drawTarget(char, width, height);
+  const user = toMask(userCanvas);
+  const target = toMask(targetCanvas);
+  const userDilated = dilate(user, 2);
+  const targetDilated = dilate(target, 2);
+  const userCount = count(user.mask);
+  const targetCount = count(target.mask);
+  const coverage = targetCount ? intersection(target.mask, userDilated.mask) / targetCount : 0;
+  const precision = userCount ? intersection(user.mask, targetDilated.mask) / userCount : 0;
+  const areaRatio = targetCount ? userCount / targetCount : 0;
+  const areaScore = areaRatio > 0 ? Math.max(0, 1 - Math.abs(Math.log(areaRatio)) / Math.log(3)) : 0;
+  const ub = maskBounds(user);
+  const tb = maskBounds(target);
+  const sizeScore = ub && tb
+    ? Math.max(0, 1 - (Math.abs(ub.width - tb.width) / Math.max(tb.width, 1) + Math.abs(ub.height - tb.height) / Math.max(tb.height, 1)) / 2)
+    : 0;
+  const aspectScore = ub && tb
+    ? Math.max(0, 1 - Math.abs((ub.width / Math.max(1, ub.height)) - (tb.width / Math.max(1, tb.height))) / 1.6)
+    : 0;
+  const userCenter = maskCenter(user);
+  const targetCenter = maskCenter(target);
+  const centerScore = userCenter && targetCenter
+    ? Math.max(0, 1 - Math.hypot(userCenter.cx - targetCenter.cx, userCenter.cy - targetCenter.cy) / 0.4)
+    : 0;
+  const expected = Number(expectedStrokes) || (Number(item?.expectedStrokes) || null);
+  const strokeScore = expected
+    ? Math.max(0.45, 1 - Math.abs(strokes.length - expected) / Math.max(expected, 8))
+    : 0.86;
+
+  const isLow = isLowStrokeItem(item || { answer: char, expectedStrokes: expected });
+  const profile = gradeProfile(settings, isLow);
+
+  const score = Math.round(100 * (
+    coverage * 0.40 +
+    precision * 0.24 +
+    sizeScore * 0.10 +
+    areaScore * 0.10 +
+    centerScore * 0.08 +
+    aspectScore * 0.04 +
+    strokeScore * 0.04
+  ));
+
+  const gates = {
+    coverage: coverage >= profile.coverage,
+    precision: precision >= profile.precision,
+    area: areaRatio >= profile.areaMin && areaRatio <= profile.areaMax,
+    size: sizeScore >= profile.size,
+    center: centerScore >= profile.center,
+    aspect: aspectScore >= profile.aspect
+  };
+  if (isLow && expected) gates.strokeMatch = Math.abs(strokes.length - expected) <= 1;
+
+  const passed = score >= profile.passScore && Object.values(gates).every((value) => value !== false);
+  const signals = {
+    coverage: Number(coverage.toFixed(3)),
+    precision: Number(precision.toFixed(3)),
+    areaRatio: Number(areaRatio.toFixed(3)),
+    areaScore: Number(areaScore.toFixed(3)),
+    sizeScore: Number(sizeScore.toFixed(3)),
+    centerScore: Number(centerScore.toFixed(3)),
+    aspectScore: Number(aspectScore.toFixed(3)),
+    strokeScore: Number(strokeScore.toFixed(3)),
+    strokeCount: strokes.length,
+    expectedStrokes: expected,
+    isLowStroke: isLow,
+    pointCount: allPoints(strokes).length
+  };
+  const feedback = buildSingleFeedback({ char, signals, gates, passed });
+
+  return { char, score, passed, recognition: char, feedback, signals, gates };
+}
+
+function splitStrokesForCompound(strokes, charCount) {
+  const all = strokeBounds(strokes);
+  if (!all || charCount <= 1) return [strokes];
+  const slotW = (all.maxX - all.minX) / charCount;
+  const slots = Array.from({ length: charCount }, () => []);
+  strokes.forEach((stroke) => {
+    const center = stroke.reduce((sum, p) => sum + p.x, 0) / stroke.length;
+    let idx = slotW > 0 ? Math.floor((center - all.minX) / slotW) : 0;
+    if (idx < 0) idx = 0;
+    if (idx >= charCount) idx = charCount - 1;
+    slots[idx].push(stroke);
+  });
+  return slots;
+}
+
 function calculateClientGrade(item, pad) {
   const strokes = pad?.strokes || [];
   const pointCount = allPoints(strokes).length;
@@ -734,34 +1263,38 @@ function calculateClientGrade(item, pad) {
     };
   }
 
-  const width = 320;
-  const height = 220;
-  const userCanvas = drawNormalizedStrokes(strokes, width, height);
-  const targetCanvas = drawTarget(item.answer, width, height);
-  const user = toMask(userCanvas);
-  const target = toMask(targetCanvas);
-  const userDilated = dilate(user, 2);
-  const targetDilated = dilate(target, 2);
-  const userCount = count(user.mask);
-  const targetCount = count(target.mask);
-  const coverage = targetCount ? intersection(target.mask, userDilated.mask) / targetCount : 0;
-  const precision = userCount ? intersection(user.mask, targetDilated.mask) / userCount : 0;
-  const ub = maskBounds(user);
-  const tb = maskBounds(target);
-  const sizeScore = ub && tb
-    ? Math.max(0, 1 - (Math.abs(ub.width - tb.width) / Math.max(tb.width, 1) + Math.abs(ub.height - tb.height) / Math.max(tb.height, 1)) / 2)
-    : 0;
-  const expected = Number(item.expectedStrokes) || null;
-  const strokeScore = expected
-    ? Math.max(0.45, 1 - Math.abs(strokes.length - expected) / Math.max(expected, 8))
-    : 0.86;
-  const score = Math.round(100 * (coverage * 0.52 + precision * 0.3 + sizeScore * 0.12 + strokeScore * 0.06));
-  const passScore = state.settings?.passScore ?? 58;
-  const passed = score >= passScore;
-  let feedback = '全体の形は近いです。';
-  if (!passed && coverage < 0.48) feedback = '部品や線が足りない可能性があります。正解を見て、空いている部分を確認しましょう。';
-  else if (!passed && precision < 0.42) feedback = '余分な線や位置ずれがありそうです。字を少し大きく、中心に書いてみましょう。';
-  else if (!passed) feedback = 'あと少しです。字の横幅と高さを正解に近づけてみましょう。';
+  const settings = state.settings || {};
+  const chars = [...(item.answer || '')];
+  const isCompound = chars.length >= 2;
+
+  if (!isCompound) {
+    return gradeSingleChar(item.answer, strokes, { settings, expectedStrokes: item.expectedStrokes, item });
+  }
+
+  const slots = splitStrokesForCompound(strokes, chars.length);
+  const charScores = chars.map((char, idx) => {
+    const charStrokes = slots[idx] || [];
+    if (!charStrokes.length || allPoints(charStrokes).length < 4) {
+      return {
+        char,
+        score: 0,
+        passed: false,
+        missing: true,
+        signals: { strokeCount: charStrokes.length, pointCount: allPoints(charStrokes).length },
+        feedback: `「${char}」がまだ書かれていません。`
+      };
+    }
+    return gradeSingleChar(char, charStrokes, { settings });
+  });
+
+  const valid = charScores.filter((c) => !c.missing);
+  const avg = valid.length ? valid.reduce((sum, c) => sum + c.score, 0) / valid.length : 0;
+  const min = valid.length ? Math.min(...valid.map((c) => c.score)) : 0;
+  const allPassed = charScores.every((c) => c.passed);
+  const score = Math.round(avg * 0.7 + min * 0.3);
+  const profile = gradeProfile(settings, false);
+  const passed = allPassed && score >= profile.passScore && min >= Math.max(45, profile.passScore - 18);
+  const feedback = buildCompoundFeedback(charScores, passed);
 
   return {
     score,
@@ -769,10 +1302,10 @@ function calculateClientGrade(item, pad) {
     recognition: item.answer,
     feedback,
     signals: {
-      coverage: Number(coverage.toFixed(3)),
-      precision: Number(precision.toFixed(3)),
-      sizeScore: Number(sizeScore.toFixed(3)),
-      strokeScore: Number(strokeScore.toFixed(3)),
+      compound: true,
+      avgScore: Math.round(avg),
+      minScore: Math.round(min),
+      charScores: charScores.map((c) => ({ char: c.char, score: c.score, passed: c.passed, missing: Boolean(c.missing) })),
       strokeCount: strokes.length,
       pointCount
     }
@@ -856,6 +1389,19 @@ function nextTestItem() {
   renderTest();
 }
 
+function previousSessionItem() {
+  const session = state.session;
+  if (!session || session.index <= 0) return;
+  session.index -= 1;
+  session.currentGrade = null;
+  session.showAnswer = false;
+  session.savedStrokes = [];
+  session.startedAt = Date.now();
+  if (session.mode === 'study') renderStudy();
+  else if (session.mode === 'flashcards') renderFlashcards();
+  else renderTest();
+}
+
 function rememberStudy(passed) {
   const session = state.session;
   const item = session?.queue[session.index];
@@ -899,10 +1445,50 @@ function rememberStudy(passed) {
   }
 }
 
+function answerFlashcard(passed) {
+  const session = state.session;
+  const item = session?.queue[session.index];
+  if (!session || session.mode !== 'flashcards' || !item || session.submitting) return;
+  session.submitting = true;
+  try {
+    window.KanjiDB.recordAttempt({
+      learnerId: state.currentLearnerId,
+      itemId: item.id,
+      mode: 'flashcard',
+      score: passed ? 88 : 25,
+      passed,
+      recognition: item.answer,
+      feedback: passed ? '復習カードで覚えた' : '復習カードでもう一回にした',
+      strokeCount: 0,
+      gradingMethod: 'flashcard',
+      durationMs: Date.now() - session.startedAt
+    });
+    if (passed) session.passSeen += 1;
+    else {
+      session.wrongSeen += 1;
+      session.queue.push({ ...item, retry: (item.retry || 0) + 1 });
+    }
+    session.index += 1;
+    session.startedAt = Date.now();
+    session.showAnswer = false;
+    session.submitting = false;
+    if (session.index >= session.queue.length) {
+      session.finished = true;
+      loadBootstrap();
+      return;
+    }
+    renderFlashcards();
+  } catch (error) {
+    session.submitting = false;
+    toast(error.message);
+    renderFlashcards();
+  }
+}
+
 function loadReport() {
   const learner = currentLearner();
   if (!learner) return;
-  state.report = window.KanjiDB.getReports(learner.id, { level: state.selectedLevel || 'all' });
+  state.report = window.KanjiDB.getReports(learner.id, { level: state.selectedLevel || 'all', units: state.selectedUnits, itemIds: state.selectedItemIds });
   renderReport();
 }
 
@@ -917,7 +1503,7 @@ function renderReport() {
   root.innerHTML = `
     <div class="panel">
       <p class="eyebrow">Summary</p>
-      <h2>${escapeHtml(currentLearner()?.name || '')} / ${escapeHtml(currentLevelLabel())}</h2>
+      <h2>${escapeHtml(currentLearner()?.name || '')} / ${escapeHtml(currentLevelLabel())} / ${escapeHtml(currentScopeLabel())}</h2>
       <div class="stat-grid" style="margin-top:14px">
         <div class="stat-card"><span>挑戦済み</span><strong>${report.summary.attempted}問</strong></div>
         <div class="stat-card"><span>復習待ち</span><strong>${report.summary.review}問</strong></div>
@@ -959,7 +1545,7 @@ function renderReport() {
 }
 
 function downloadCsv() {
-  const csv = window.KanjiDB.exportItemsCsv({ level: state.selectedLevel || 'all' });
+  const csv = window.KanjiDB.exportItemsCsv({ level: state.selectedLevel || 'all', units: state.selectedUnits, itemIds: state.selectedItemIds });
   const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
@@ -979,6 +1565,52 @@ function bindEvents() {
     const levelButton = event.target.closest('[data-level]');
     if (levelButton) {
       state.selectedLevel = levelButton.dataset.level;
+      state.selectedUnits = [];
+      state.selectedItemIds = [];
+      state.itemPickSearch = '';
+      state.session = null;
+      state.report = null;
+      loadBootstrap();
+      if (state.view === 'report') loadReport();
+    }
+
+    if (event.target.closest('[data-scope-all]')) {
+      state.selectedUnits = [];
+      state.selectedItemIds = [];
+      state.session = null;
+      state.report = null;
+      loadBootstrap();
+      if (state.view === 'report') loadReport();
+    }
+
+    const unitButton = event.target.closest('[data-unit-scope]');
+    if (unitButton) {
+      const unit = unitButton.dataset.unitScope;
+      state.selectedUnits = state.selectedUnits.includes(unit)
+        ? state.selectedUnits.filter((row) => row !== unit)
+        : state.selectedUnits.concat(unit);
+      state.selectedItemIds = [];
+      state.session = null;
+      state.report = null;
+      loadBootstrap();
+      if (state.view === 'report') loadReport();
+    }
+
+    const pickKanji = event.target.closest('[data-pick-kanji]');
+    if (pickKanji) {
+      const id = pickKanji.dataset.pickKanji;
+      state.selectedItemIds = state.selectedItemIds.includes(id)
+        ? state.selectedItemIds.filter((row) => row !== id)
+        : state.selectedItemIds.concat(id);
+      state.session = null;
+      state.report = null;
+      loadBootstrap();
+      if (state.view === 'report') loadReport();
+    }
+
+    const removeKanji = event.target.closest('[data-remove-kanji]');
+    if (removeKanji) {
+      state.selectedItemIds = state.selectedItemIds.filter((id) => id !== removeKanji.dataset.removeKanji);
       state.session = null;
       state.report = null;
       loadBootstrap();
@@ -992,6 +1624,14 @@ function bindEvents() {
       renderTestLimitTabs();
     }
 
+    const modeButton = event.target.closest('[data-grade-mode]');
+    if (modeButton) {
+      const nextMode = modeButton.dataset.gradeMode;
+      if (state.settings?.gradeMode !== nextMode) {
+        persistSettings({ gradeMode: nextMode });
+      }
+    }
+
     const jump = event.target.closest('[data-view-jump]');
     if (jump) switchView(jump.dataset.viewJump);
 
@@ -999,19 +1639,28 @@ function bindEvents() {
     if (event.target.closest('#startStudy')) prepareStudy();
     if (event.target.closest('#startDueTest')) prepareTest(false);
     if (event.target.closest('#startWrongTest') || event.target.closest('#startWrongTestAgain')) prepareTest(true);
+    if (event.target.closest('#startFlashcards') || event.target.closest('#startFlashcardsAgain')) prepareFlashcards();
     if (event.target.closest('#gradeButton')) gradeCurrent();
     if (event.target.closest('[data-study-grade]')) gradeStudyCurrent();
     if (event.target.closest('#nextTestItem')) nextTestItem();
+    if (event.target.closest('[data-prev-item]')) previousSessionItem();
     if (event.target.closest('#endSession')) {
       if (state.session) {
         state.session.finished = true;
         if (state.session.mode === 'study') renderStudy();
+        else if (state.session.mode === 'flashcards') renderFlashcards();
         else renderTest();
       }
       loadBootstrap();
     }
     if (event.target.closest('[data-study-pass]')) rememberStudy(true);
     if (event.target.closest('[data-study-repeat]')) rememberStudy(false);
+    if (event.target.closest('[data-flip-card]') && state.session?.mode === 'flashcards') {
+      state.session.showAnswer = !state.session.showAnswer;
+      renderFlashcards();
+    }
+    if (event.target.closest('[data-card-pass]')) answerFlashcard(true);
+    if (event.target.closest('[data-card-repeat]')) answerFlashcard(false);
 
     const single = event.target.closest('[data-single-test]');
     if (single) singleItemSession(single.dataset.singleTest);
@@ -1065,11 +1714,26 @@ function bindEvents() {
     const unit = $('#importUnit').value;
     const text = $('#importText').value;
     try {
-      const result = window.KanjiDB.importItems({ unit, text });
+      const level = state.selectedLevel && state.selectedLevel !== 'all' ? state.selectedLevel : undefined;
+      const result = window.KanjiDB.importItems({ unit, text, level });
+      if (result.count && state.selectedUnits.length) {
+        state.selectedUnits = [...new Set(state.selectedUnits.concat(unit))];
+      }
       loadBootstrap();
       toast(`${result.count}問を追加しました`);
     } catch (error) {
       toast(error.message);
+    }
+  });
+
+  $('#importFile').addEventListener('change', async (event) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    try {
+      $('#importText').value = await file.text();
+      toast('ファイル内容を貼り付け欄に読み込みました');
+    } catch (error) {
+      toast('ファイルを読み込めませんでした');
     }
   });
 
@@ -1094,6 +1758,11 @@ function bindEvents() {
     renderAdmin();
   });
 
+  $('#kanjiSearchInput').addEventListener('input', (event) => {
+    state.itemPickSearch = event.target.value;
+    renderScopePicker();
+  });
+
   document.addEventListener('input', (event) => {
     if (event.target.id === 'passScoreRange') {
       const value = Number(event.target.value);
@@ -1107,6 +1776,10 @@ function bindEvents() {
   document.addEventListener('change', (event) => {
     if (event.target.id === 'repeatWrongToggle') persistSettings({ repeatWrongImmediately: event.target.checked });
   });
+
+  document.addEventListener('touchmove', (event) => {
+    if (document.body.classList.contains('is-writing')) event.preventDefault();
+  }, { passive: false });
 
   window.addEventListener('resize', () => {
     if (state.pad) {

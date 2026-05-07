@@ -8,10 +8,10 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=BIZ+UDPGothic:wght@400;700&family=BIZ+UDPMincho:wght@700&family=Zen+Kaku+Gothic+New:wght@500;700;900&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="styles.css">
-  <script src="questionBank.js" defer></script>
-  <script src="db.js" defer></script>
-  <script src="app.js" defer></script>
+  <link rel="stylesheet" href="styles.css?v=2026-05-07-phaseA">
+  <script src="questionBank.js?v=2026-05-07-phaseA" defer></script>
+  <script src="db.js?v=2026-05-07-phaseA" defer></script>
+  <script src="app.js?v=2026-05-07-phaseA" defer></script>
 </head>
 <body>
   <div class="app-shell">
@@ -36,6 +36,10 @@
         <button class="nav-item" data-view="test" type="button">
           <span class="nav-icon" aria-hidden="true">✓</span>
           テスト編
+        </button>
+        <button class="nav-item" data-view="flashcards" type="button">
+          <span class="nav-icon" aria-hidden="true">□</span>
+          復習カード
         </button>
         <button class="nav-item" data-view="admin" type="button">
           <span class="nav-icon" aria-hidden="true">＋</span>
@@ -80,6 +84,25 @@
         <div class="level-tabs" id="levelTabs"></div>
       </section>
 
+      <section class="scope-strip" aria-label="対象範囲">
+        <div class="scope-head">
+          <div>
+            <p class="eyebrow">Scope</p>
+            <strong>対象範囲</strong>
+          </div>
+          <div class="scope-summary" id="scopeSummary"></div>
+        </div>
+        <div class="unit-tabs" id="unitTabs"></div>
+        <div class="kanji-picker">
+          <label class="field kanji-search-field">
+            <span>漢字を検索して選ぶ</span>
+            <input id="kanjiSearchInput" type="search" placeholder="例: 引 / ひく / 図書館 / 同音異義語">
+          </label>
+          <div class="selected-kanji-list" id="selectedKanjiList"></div>
+          <div class="kanji-search-results" id="kanjiSearchResults"></div>
+        </div>
+      </section>
+
       <section class="view is-active" id="view-dashboard" aria-labelledby="viewTitle">
         <div class="dashboard-grid">
           <div class="panel intro-panel">
@@ -90,6 +113,7 @@
               <div class="quick-actions">
                 <button class="button primary hero-action" id="startDueTest" type="button"><span aria-hidden="true">✓</span>今日のテスト</button>
                 <button class="button danger" id="startWrongTest" type="button"><span aria-hidden="true">!</span>間違いだけ</button>
+                <button class="button gold" id="startFlashcards" type="button"><span aria-hidden="true">□</span>復習カード</button>
                 <button class="button secondary" id="startStudy" type="button"><span aria-hidden="true">✎</span>学習編</button>
               </div>
               <div class="test-limit-panel" aria-label="出題数">
@@ -137,6 +161,10 @@
         <div class="workbench" id="testWorkbench"></div>
       </section>
 
+      <section class="view" id="view-flashcards" aria-labelledby="viewTitle">
+        <div class="workbench" id="flashcardWorkbench"></div>
+      </section>
+
       <section class="view" id="view-admin" aria-labelledby="viewTitle">
         <div class="admin-grid">
           <div class="panel">
@@ -156,8 +184,12 @@
                 <textarea id="importText" rows="9" spellcheck="false">どくしょ,読書,休日に本を読むこと,読書の時間を決める
 としょかん,図書館,本を借りたり読んだりする場所,図書館で調べる</textarea>
               </label>
+              <label class="field">
+                <span>CSV / TXTファイル</span>
+                <input id="importFile" type="file" accept=".csv,.tsv,.txt,text/csv,text/tab-separated-values,text/plain">
+              </label>
               <div class="hint">
-                形式: 読み,正解,問題文,例文 または 単元,読み,正解,問題文,例文,画数
+                形式: 読み,正解,問題文,例文 または 単元,読み,正解,問題文,例文,画数,音読み,訓読み
               </div>
               <button class="button primary" type="submit">一括追加</button>
             </form>

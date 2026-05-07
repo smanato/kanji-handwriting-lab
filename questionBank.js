@@ -1,6 +1,6 @@
 // Generated from MEXT/Japanese education public reference pages.
 // Do not edit by hand unless the source curriculum changes.
-const BANK_VERSION = '2026-05-06-expanded-joyo';
+const BANK_VERSION = '2026-05-07-junior-grade-split';
 
 const GRADE_KANJI = {
   "小1": [
@@ -2201,7 +2201,7 @@ const READINGS = {
   "逸": "いつ",
   "茨": "いばら",
   "芋": "いも",
-  "引": "いん",
+  "引": "ひく",
   "印": "いん",
   "因": "いん",
   "咽": "いん",
@@ -4302,16 +4302,30 @@ const LEVELS = [
   { id: '小4', label: '小学4年', short: '小4' },
   { id: '小5', label: '小学5年', short: '小5' },
   { id: '小6', label: '小学6年', short: '小6' },
-  { id: '中学', label: '中学生', short: '中' }
+  { id: '中1', label: '中学1年', short: '中1' },
+  { id: '中2', label: '中学2年', short: '中2' },
+  { id: '中3', label: '中学3年', short: '中3' }
 ];
 
+function juniorLevelFor(index) {
+  if (index < 370) return '中1';
+  if (index < 740) return '中2';
+  return '中3';
+}
+
+function juniorIndexFor(index) {
+  if (index < 370) return index;
+  if (index < 740) return index - 370;
+  return index - 740;
+}
+
 function levelUnit(level, index) {
-  if (level === '中学') return `中学 常用漢字 ${Math.floor(index / 120) + 1}`;
+  if (level.startsWith('中')) return `${level} 常用漢字 ${Math.floor(index / 90) + 1}`;
   return `${level} 配当漢字`;
 }
 
 function levelPrompt(level, reading) {
-  const label = level === '中学' ? '中学生で扱う常用漢字' : `${level}で習う漢字`;
+  const label = level.startsWith('中') ? `${level}相当で扱う常用漢字` : `${level}で習う漢字`;
   return `読み「${reading}」に合う、${label}を一字で書く。`;
 }
 
@@ -4319,14 +4333,16 @@ function buildQuestionBank() {
   const items = [];
   Object.entries(GRADE_KANJI).forEach(([level, chars]) => {
     chars.forEach((answer, index) => {
+      const itemLevel = level === '中学' ? juniorLevelFor(index) : level;
+      const itemIndex = level === '中学' ? juniorIndexFor(index) : index;
       const reading = READINGS[answer] || answer;
       items.push({
-        id: `bank_${level}_${String(index + 1).padStart(4, '0')}`,
-        level,
-        unit: levelUnit(level, index),
+        id: `bank_${itemLevel}_${String(itemIndex + 1).padStart(4, '0')}`,
+        level: itemLevel,
+        unit: levelUnit(itemLevel, itemIndex),
         reading,
         answer,
-        prompt: levelPrompt(level, reading),
+        prompt: levelPrompt(itemLevel, reading),
         example: `${answer} を正しく書く。`,
         expectedStrokes: null,
         tags: ['標準漢字']
